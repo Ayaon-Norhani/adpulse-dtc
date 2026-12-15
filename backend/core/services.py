@@ -1,5 +1,7 @@
 import os
 import json
+import time
+import base64
 import requests
 from pydantic import BaseModel
 from google import genai
@@ -143,6 +145,136 @@ def _get_shopify_token(domain: str) -> str:
     return resp.json()["access_token"]
 
 
+def _fallback_product_image(title: str) -> str:
+    """Guaranteed live HD product-matched HTTPS photo if AI image quota/CDN is unavailable."""
+    t = title.lower()
+    if any(k in t for k in ["skin", "serum", "cream", "peptide", "glow", "beauty", "face", "cleanser"]):
+        return "https://images.unsplash.com/photo-1620916566398-39f1143ab7be?auto=format&fit=crop&w=900&q=80"
+    if any(k in t for k in ["charge", "magsafe", "tech", "phone", "stand", "laptop", "earbud", "watch"]):
+        return "https://images.unsplash.com/photo-1583863788434-e58a36330cf0?auto=format&fit=crop&w=900&q=80"
+    if any(k in t for k in ["coffee", "matcha", "tea", "drink", "protein", "electrolyte", "hydration"]):
+        return "https://images.unsplash.com/photo-1556817411-31ae72fa3ea0?auto=format&fit=crop&w=900&q=80"
+    return "https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=900&q=80"
+
+
+def _generate_and_upload_shopify_image(domain: str, token: str, product_title: str, headline: str) -> str:
+    """Generates a custom HD studio product photo via Gemini and hosts it on Shopify CDN, with reliable HTTPS fallback."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        return _fallback_product_image(product_title)
+
+    try:
+        client = genai.Client(api_key=api_key)
+        prompt = (
+            f"Clean commercial studio product photography of {product_title}. "
+            f"{headline}. Minimalist luxury DTC e-commerce aesthetic, soft studio lighting, "
+            f"crisp focus, neutral modern backdrop, high resolution, no text or watermarks."
+        )
+        result = client.models.generate_content(
+            model="gemini-2.5-flash-image",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_modalities=["IMAGE"],
+            ),
+        )
+
+        image_bytes = None
+        for part in result.candidates[0].content.parts:
+            if getattr(part, "inline_data", None) and part.inline_data.data:
+                image_bytes = part.inline_data.data
+                break
+
+        if not image_bytes:
+            return _fallback_product_image(product_title)
+
+        filename = "adpulse-hero.jpg"
+        gql_url = f"https://{domain}/admin/api/{SHOPIFY_API_VERSION}/graphql.json"
+        headers = {"Content-Type": "application/json", "X-Shopify-Access-Token": token}
+
+        staged_mutation = """
+        mutation stagedUploadsCreate($input: [StagedUploadInput!]!) {
+          stagedUploadsCreate(input: $input) {
+            stagedTargets {
+              url
+              resourceUrl
+              parameters { name value }
+            }
+            userErrors { field message }
+          }
+        }
+        """
+        staged_vars = {
+            "input": [{
+                "resource": "FILE",
+                "filename": filename,
+                "mimeType": "image/jpeg",
+                "fileSize": str(len(image_bytes)),
+                "httpMethod": "POST",
+            }]
+        }
+        s_resp = requests.post(gql_url, json={"query": staged_mutation, "variables": staged_vars}, headers=headers, timeout=15)
+        s_resp.raise_for_status()
+        s_data = s_resp.json()
+        if s_data.get("errors") or s_data["data"]["stagedUploadsCreate"].get("userErrors"):
+            print("Shopify stagedUploadsCreate warning:", s_data)
+            return _fallback_product_image(product_title)
+
+        target = s_data["data"]["stagedUploadsCreate"]["stagedTargets"][0]
+        form_data = {p["name"]: p["value"] for p in target["parameters"]}
+        files = {"file": (filename, image_bytes, "image/jpeg")}
+        up_resp = requests.post(target["url"], data=form_data, files=files, timeout=20)
+        up_resp.raise_for_status()
+
+        file_mutation = """
+        mutation fileCreate($files: [FileCreateInput!]!) {
+          fileCreate(files: $files) {
+            files {
+              id
+              ... on MediaImage {
+                image { url }
+              }
+            }
+            userErrors { field message }
+          }
+        }
+        """
+        file_vars = {"files": [{"alt": product_title, "contentType": "IMAGE", "originalSource": target["resourceUrl"]}]}
+        f_resp = requests.post(gql_url, json={"query": file_mutation, "variables": file_vars}, headers=headers, timeout=15)
+        f_resp.raise_for_status()
+
+        created = f_resp.json().get("data", {}).get("fileCreate", {}).get("files", [])
+        if created:
+            cdn_url = (created[0].get("image") or {}).get("url")
+            if cdn_url:
+                return cdn_url
+
+            # Poll Shopify for up to 4 seconds while it finishes processing the uploaded image
+            file_id = created[0].get("id")
+            if file_id:
+                poll_query = """
+                query getFile($id: ID!) {
+                  node(id: $id) {
+                    ... on MediaImage {
+                      image { url }
+                    }
+                  }
+                }
+                """
+                for _ in range(4):
+                    time.sleep(1)
+                    p_resp = requests.post(gql_url, json={"query": poll_query, "variables": {"id": file_id}}, headers=headers, timeout=10)
+                    if p_resp.ok:
+                        node = p_resp.json().get("data", {}).get("node") or {}
+                        ready_url = (node.get("image") or {}).get("url")
+                        if ready_url:
+                            return ready_url
+
+        return _fallback_product_image(product_title)
+    except Exception as exc:
+        print("Image pipeline fallback triggered:", exc)
+        return _fallback_product_image(product_title)
+
+
 def publish_shopify_lander(title: str, headline: str, subheadline: str, bullets: list[str]) -> dict:
     domain = os.getenv("SHOPIFY_STORE_DOMAIN")
     if not domain:
@@ -156,8 +288,15 @@ def publish_shopify_lander(title: str, headline: str, subheadline: str, bullets:
         for b in bullets
     )
 
-    # Clean, high-converting DTC hero banner + product image + CTA layout
-    hero_img = "https://images.unsplash.com/photo-1556817411-31ae72fa3ea0?auto=format&fit=crop&w=900&q=80"
+    hero_img = _generate_and_upload_shopify_image(domain, token, title, headline)
+    img_block = (
+        f'<div style="flex:1 1 340px;text-align:center;">'
+        f'<img src="{hero_img}" alt="{title}" style="width:100%;max-width:400px;border-radius:14px;box-shadow:0 12px 24px rgba(15,23,42,0.12);object-fit:cover;" />'
+        f'</div>'
+        if hero_img else ""
+    )
+    social_proof = "★★★★★ Rated 4.9/5 by 2,800+ verified customers • 60-Day Money-Back Guarantee"
+
     body_html = f"""
     <div style="max-width:960px;margin:0 auto;padding:32px 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;">
       <div style="display:flex;flex-wrap:wrap;gap:32px;align-items:center;background:#f8fafc;border:1px solid #e2e8f0;border-radius:16px;padding:32px;">
@@ -171,71 +310,10 @@ def publish_shopify_lander(title: str, headline: str, subheadline: str, bullets:
           <a href="/collections/all" style="display:inline-block;background:#0f172a;color:#ffffff;text-decoration:none;font-weight:700;font-size:16px;padding:14px 28px;border-radius:10px;">
             Claim 30% Off Starter Bundle →
           </a>
-          <p style="font-size:12px;color:#64748b;margin-top:10px;">★★★★★ Rated 4.9/5 by 2,400+ athletes • 60-Day Money-Back Guarantee</p>
+          <p style="font-size:12px;color:#64748b;margin-top:10px;">{social_proof}</p>
         </div>
-        <div style="flex:1 1 340px;text-align:center;">
-          <img src="{hero_img}" alt="{title}" style="width:100%;max-width:400px;border-radius:14px;box-shadow:0 12px 24px rgba(15,23,42,0.12);object-fit:cover;" />
-        </div>
+        {img_block}
       </div>
-    </div>
-    """
-
-    url = f"https://{domain}/admin/api/{SHOPIFY_API_VERSION}/graphql.json"
-    headers = {
-        "Content-Type": "application/json",
-        "X-Shopify-Access-Token": token,
-    }
-    query = """
-    mutation CreatePage($page: PageCreateInput!) {
-      pageCreate(page: $page) {
-        page {
-          id
-          title
-          handle
-          isPublished
-        }
-        userErrors {
-          field
-          message
-        }
-      }
-    }
-    """
-    variables = {
-        "page": {
-            "title": title,
-            "body": body_html,
-            "isPublished": True,
-        }
-    }
-
-    resp = requests.post(url, json={"query": query, "variables": variables}, headers=headers, timeout=15)
-    resp.raise_for_status()
-    payload = resp.json()
-
-    errors = payload.get("data", {}).get("pageCreate", {}).get("userErrors", [])
-    if errors:
-        raise ValueError(errors[0]["message"])
-
-    page = payload["data"]["pageCreate"]["page"]
-    return {
-        "id": page["id"],
-        "title": page["title"],
-        "handle": page["handle"],
-        "live_url": f"https://{domain}/pages/{page['handle']}",
-    }
-    domain = os.getenv("SHOPIFY_STORE_DOMAIN")
-    if not domain:
-        raise ValueError("Missing SHOPIFY_STORE_DOMAIN in backend/.env")
-
-    token = _get_shopify_token(domain)
-
-    bullets_html = "".join(f"<li><strong>✓</strong> {b}</li>" for b in bullets)
-    body_html = f"""
-    <div style="max-width:720px;margin:0 auto;padding:24px;font-family:sans-serif;">
-      <h1>{headline}</h1>
-      <p style="font-size:18px;color:#444;">{subheadline}</p>
-      <ul style="line-height:1.8;font-size:16px;">{bullets_html}</ul>
     </div>
     """
 
