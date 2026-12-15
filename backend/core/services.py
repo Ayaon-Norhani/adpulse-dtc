@@ -1,7 +1,7 @@
 import os
+import re
 import json
 import time
-import urllib.parse
 import requests
 from pydantic import BaseModel
 from google import genai
@@ -158,18 +158,18 @@ def _get_shopify_token(domain: str) -> str:
     return resp.json()["access_token"]
 
 
-def _dynamic_ai_image_url(product_title: str, angle_prompt: str, seed_offset: int) -> str:
-    """Generates a unique, on-the-fly HD studio product image URL without hitting parallel rate limits."""
-    clean_title = product_title.replace("- Offer Lander", "").strip()
-    prompt = urllib.parse.quote(
-        f"commercial studio product photography of {clean_title}, {angle_prompt}, "
-        f"minimalist luxury ecommerce aesthetic, soft studio lighting, 4k photorealistic, no text"
-    )
-    seed = (abs(hash(clean_title)) + seed_offset) % 100000
-    return f"https://image.pollinations.ai/prompt/{prompt}?width=900&height=675&seed={seed}&model=flux&nologo=true"
+def _keyword_product_photo_url(product_title: str, extra_tag: str, seed_offset: int) -> str:
+    """Searches real, high-resolution product photos matching the entered product keywords without rate-limit banners."""
+    clean_title = product_title.replace("- Offer Lander", "").strip().lower()
+    words = [w for w in re.findall(r"[a-z]+", clean_title) if len(w) > 3]
+    # Skip brand-like first word if descriptive product nouns exist
+    keywords = words[1:4] if len(words) > 1 else (words[:2] or ["product"])
+    tags = ",".join(keywords + [extra_tag])
+    lock = (abs(hash(clean_title)) + seed_offset) % 9999
+    return f"https://loremflickr.com/900/675/{tags}/all?lock={lock}"
 
 
-def _upload_bytes_to_shopify_cdn(domain: str, token: str, image_bytes: bytes, filename: str, alt_text: str) -> str | None:
+def _upload_bytes_to_shopify_cdn(domain: str, token: str, image_bytes: bytes, mime_type: str, filename: str, alt_text: str) -> str | None:
     """Uploads raw image bytes to Shopify Files via GraphQL and polls until the public CDN URL is ready."""
     gql_url = f"https://{domain}/admin/api/{SHOPIFY_API_VERSION}/graphql.json"
     headers = {"Content-Type": "application/json", "X-Shopify-Access-Token": token}
@@ -190,7 +190,7 @@ def _upload_bytes_to_shopify_cdn(domain: str, token: str, image_bytes: bytes, fi
         "input": [{
             "resource": "FILE",
             "filename": filename,
-            "mimeType": "image/jpeg",
+            "mimeType": mime_type,
             "fileSize": str(len(image_bytes)),
             "httpMethod": "POST",
         }]
@@ -199,11 +199,12 @@ def _upload_bytes_to_shopify_cdn(domain: str, token: str, image_bytes: bytes, fi
     s_resp.raise_for_status()
     s_data = s_resp.json()
     if s_data.get("errors") or s_data["data"]["stagedUploadsCreate"].get("userErrors"):
+        print("Shopify stagedUploadsCreate error:", s_data)
         return None
 
     target = s_data["data"]["stagedUploadsCreate"]["stagedTargets"][0]
     form_data = {p["name"]: p["value"] for p in target["parameters"]}
-    files = {"file": (filename, image_bytes, "image/jpeg")}
+    files = {"file": (filename, image_bytes, mime_type)}
     up_resp = requests.post(target["url"], data=form_data, files=files, timeout=20)
     up_resp.raise_for_status()
 
@@ -243,7 +244,7 @@ def _upload_bytes_to_shopify_cdn(domain: str, token: str, image_bytes: bytes, fi
           }
         }
         """
-        for _ in range(3):
+        for _ in range(5):
             time.sleep(1)
             p_resp = requests.post(gql_url, json={"query": poll_query, "variables": {"id": file_id}}, headers=headers, timeout=10)
             if p_resp.ok:
@@ -255,12 +256,12 @@ def _upload_bytes_to_shopify_cdn(domain: str, token: str, image_bytes: bytes, fi
 
 
 def _generate_product_gallery(domain: str, token: str, product_title: str, headline: str) -> list[dict]:
-    """Generates 3 distinct HD product angles hosted on Shopify CDN so zero external rate-limit images ever appear."""
+    """Generates 3 custom studio product photos via Gemini -> Shopify CDN, with keyword-matched real photo backup."""
     clean_title = product_title.replace("- Offer Lander", "").strip()
     angles = [
-        {"label": "1 • Studio Hero", "prompt": f"hero studio packshot on clean neutral setting, {headline}", "seed": 11},
-        {"label": "2 • Lifestyle View", "prompt": "in real everyday luxury home or bedroom setting, natural morning sunlight", "seed": 29},
-        {"label": "3 • Detail & Texture", "prompt": "macro close-up highlighting silky breathable weave, stitching, and premium texture", "seed": 47},
+        {"label": "1 • Studio Hero", "prompt": f"hero studio product shot on clean minimalist surface, {headline}", "tag": "product", "seed": 11},
+        {"label": "2 • Lifestyle View", "prompt": "in real everyday luxury home or lifestyle setting, soft natural light", "tag": "lifestyle", "seed": 29},
+        {"label": "3 • Detail & Texture", "prompt": "macro close-up highlighting ingredients, material quality, and craftsmanship", "tag": "closeup", "seed": 47},
     ]
 
     api_key = os.getenv("GEMINI_API_KEY")
@@ -270,35 +271,41 @@ def _generate_product_gallery(domain: str, token: str, product_title: str, headl
     for idx, angle in enumerate(angles, start=1):
         img_url = None
         if client:
-            try:
-                result = client.models.generate_content(
-                    model="gemini-2.5-flash-image",
-                    contents=(
-                        f"Clean commercial product photography of {clean_title}, {angle['prompt']}. "
-                        f"Minimalist luxury DTC e-commerce aesthetic, high resolution, no text or watermarks."
-                    ),
-                    config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
-                )
-                image_bytes = None
-                for part in result.candidates[0].content.parts:
-                    if getattr(part, "inline_data", None) and part.inline_data.data:
-                        image_bytes = part.inline_data.data
-                        break
-                if image_bytes:
-                    img_url = _upload_bytes_to_shopify_cdn(
-                        domain, token, image_bytes, f"adpulse-slide-{idx}.jpg", f"{clean_title} - {angle['label']}"
+            for _ in range(2):
+                try:
+                    result = client.models.generate_content(
+                        model="gemini-2.5-flash-image",
+                        contents=(
+                            f"Clean commercial studio product photography of {clean_title}, {angle['prompt']}. "
+                            f"Minimalist luxury DTC e-commerce aesthetic, high resolution, no text or watermarks."
+                        ),
+                        config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
                     )
-            except Exception:
-                img_url = None
+                    image_bytes = None
+                    mime_type = "image/jpeg"
+                    for part in result.candidates[0].content.parts:
+                        if getattr(part, "inline_data", None) and part.inline_data.data:
+                            image_bytes = part.inline_data.data
+                            mime_type = getattr(part.inline_data, "mime_type", None) or "image/jpeg"
+                            break
+                    if image_bytes:
+                        ext = "png" if "png" in mime_type else "jpg"
+                        img_url = _upload_bytes_to_shopify_cdn(
+                            domain, token, image_bytes, mime_type, f"adpulse-slide-{idx}.{ext}", f"{clean_title} - {angle['label']}"
+                        )
+                        if img_url:
+                            break
+                except Exception as exc:
+                    print(f"Slide {idx} Gemini image attempt failed:", exc)
+                    time.sleep(1)
 
         if not img_url:
-            img_url = _dynamic_ai_image_url(clean_title, angle["prompt"], angle["seed"])
+            img_url = _keyword_product_photo_url(clean_title, angle["tag"], angle["seed"])
 
         gallery.append({
             "id": f"adpulse-slide-{idx}",
             "label": angle["label"],
             "url": img_url,
-            "lazy": 'loading="lazy"' if idx > 1 else 'loading="eager"',
         })
 
     return gallery
@@ -321,7 +328,7 @@ def publish_shopify_lander(title: str, headline: str, subheadline: str, bullets:
 
     slides_html = "".join(
         f'<div id="{item["id"]}" style="flex:0 0 100%;scroll-snap-align:start;scroll-snap-stop:always;box-sizing:border-box;">'
-        f'<img src="{item["url"]}" alt="{title} - {item["label"]}" {item["lazy"]} '
+        f'<img src="{item["url"]}" alt="{title} - {item["label"]}" '
         f'style="width:100%;height:340px;border-radius:14px;object-fit:cover;display:block;" />'
         f'</div>'
         for item in gallery
